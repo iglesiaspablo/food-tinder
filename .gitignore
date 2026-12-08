@@ -1,0 +1,5 @@
+build/
+*.zip
+.env
+.DS_Store
+*.log

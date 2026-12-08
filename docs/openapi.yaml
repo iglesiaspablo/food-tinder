@@ -1,0 +1,266 @@
+openapi: 3.0.3
+info:
+  title: Food Tinder API
+  version: 1.0.0
+  description: >-
+    Sessions vote on products with a score from 1 to 5. Voting again on the same
+    product replaces the previous score. Every response carries an
+    X-Request-Id header (a client-sent value up to 128 bytes is echoed back).
+# Only the /votes endpoints need a token; the others opt out with security: [].
+security:
+  - sessionToken: []
+servers:
+  - url: https://tawvbwp0qk.execute-api.us-east-2.amazonaws.com
+    description: Live (AWS Lambda + API Gateway, us-east-2)
+  - url: http://localhost:8080
+    description: Local (make run)
+
+paths:
+  /sessions:
+    post:
+      summary: Create a session
+      description: >-
+        Returns the session's token. The token is the session's only
+        credential: send it as `Authorization: Bearer <token>` on the /votes
+        endpoints. It is returned only here and cannot be recovered, since the
+        server stores just its hash.
+      security: []
+      responses:
+        "201":
+          description: Session created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/X-Request-Id" }
+            Cache-Control:
+              description: Always `no-store`; the body holds a credential.
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Session" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /votes/{productId}:
+    put:
+      summary: Cast or update the session's vote on a product
+      description: >-
+        Idempotent upsert. Re-sending the same vote is safe. The token is
+        checked before the body, so an unauthenticated request always gets 401.
+        The product must be listed by the Foodji machine; the list is cached
+        for 15 minutes and refetched at most once a minute.
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          description: Product id as received from Foodji (URL-encode special characters). On the AWS deployment it cannot contain "/", "?" or "%" (API Gateway decodes the path before routing).
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [score]
+              properties:
+                score: { type: integer, minimum: 1, maximum: 5 }
+      responses:
+        "200":
+          description: The stored vote.
+          headers: { X-Request-Id: { $ref: "#/components/headers/X-Request-Id" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Vote" }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: The product is not on the Foodji machine (code `unknown_product`).
+          headers: { X-Request-Id: { $ref: "#/components/headers/X-Request-Id" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503":
+          description: >-
+            The Foodji product list has never been loaded on this instance, so the
+            product can't be checked (code `unavailable`). After one successful load,
+            a Foodji outage falls back to the last list instead.
+          headers: { X-Request-Id: { $ref: "#/components/headers/X-Request-Id" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /votes:
+    get:
+      summary: List the session's votes
+      responses:
+        "200":
+          description: Votes sorted by productId; an empty array if none.
+          headers: { X-Request-Id: { $ref: "#/components/headers/X-Request-Id" } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [votes]
+                properties:
+                  votes:
+                    type: array
+                    items:
+                      type: object
+                      required: [productId, score, updatedAt]
+                      properties:
+                        productId: { type: string }
+                        score: { type: integer, minimum: 1, maximum: 5 }
+                        updatedAt: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /products/scores:
+    get:
+      summary: Average score per product across all sessions
+      security: []
+      responses:
+        "200":
+          description: Scores sorted by productId; an empty array if none.
+          headers: { X-Request-Id: { $ref: "#/components/headers/X-Request-Id" } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scores]
+                properties:
+                  scores:
+                    type: array
+                    items:
+                      type: object
+                      required: [productId, averageScore, voteCount]
+                      properties:
+                        productId: { type: string }
+                        averageScore:
+                          type: number
+                          description: Rounded to two decimals.
+                          example: 4.33
+                        voteCount: { type: integer, minimum: 1 }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /products/{productId}/score:
+    get:
+      summary: One product's average score and how many votes each score got
+      description: >-
+        Votes are aggregated, never listed, so nothing in the response links to
+        a session. A product nobody voted on (or an unknown id) gets 200 with
+        voteCount 0, a null average and all counts at 0.
+      security: []
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          description: Same rules as in PUT /votes/{productId}.
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        "200":
+          description: The product's score.
+          headers: { X-Request-Id: { $ref: "#/components/headers/X-Request-Id" } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [productId, averageScore, voteCount, distribution]
+                properties:
+                  productId: { type: string }
+                  averageScore:
+                    type: number
+                    nullable: true
+                    description: Rounded to two decimals; null when there are no votes.
+                    example: 4.33
+                  voteCount: { type: integer, minimum: 0 }
+                  distribution:
+                    type: object
+                    description: Number of votes per score, with every score present.
+                    required: ["1", "2", "3", "4", "5"]
+                    properties:
+                      "1": { type: integer, minimum: 0 }
+                      "2": { type: integer, minimum: 0 }
+                      "3": { type: integer, minimum: 0 }
+                      "4": { type: integer, minimum: 0 }
+                      "5": { type: integer, minimum: 0 }
+                    example: { "1": 0, "2": 0, "3": 0, "4": 2, "5": 1 }
+        "400": { $ref: "#/components/responses/InvalidRequest" }
+        "500": { $ref: "#/components/responses/Internal" }
+
+  /health:
+    get:
+      summary: Health check (pings the database)
+      security: []
+      responses:
+        "200":
+          description: The API and database are reachable.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [ok] }
+        "503":
+          description: The database is unreachable (code `unavailable`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+components:
+  securitySchemes:
+    sessionToken:
+      type: http
+      scheme: bearer
+      description: The token returned by POST /sessions (43 base64url characters).
+  headers:
+    X-Request-Id:
+      description: Request id, also present in the server logs.
+      schema: { type: string }
+  schemas:
+    Session:
+      type: object
+      required: [token, createdAt]
+      properties:
+        token:
+          type: string
+          pattern: "^[A-Za-z0-9_-]{43}$"
+          description: Bearer token for the session. Keep it secret.
+        createdAt: { type: string, format: date-time }
+    Vote:
+      type: object
+      required: [productId, score, createdAt, updatedAt]
+      properties:
+        productId: { type: string }
+        score: { type: integer, minimum: 1, maximum: 5 }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, enum: [invalid_request, unauthorized, unknown_product, internal, unavailable] }
+            message: { type: string }
+  responses:
+    InvalidRequest:
+      description: Malformed product id, body or score (code `invalid_request`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: >-
+        The bearer token is missing, malformed or matches no session (code
+        `unauthorized`). The three cases are not told apart.
+      headers:
+        WWW-Authenticate:
+          schema: { type: string, enum: [Bearer] }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Internal:
+      description: Unexpected server error (code `internal`); details are only logged.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }

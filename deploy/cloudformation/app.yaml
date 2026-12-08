@@ -1,0 +1,60 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: "food-tinder API: an API Gateway HTTP API in front of one Go Lambda."
+
+Parameters:
+  MongoUri:
+    Type: String
+    NoEcho: true
+    Description: MongoDB connection string (Atlas mongodb+srv://...).
+  MongoDatabase:
+    Type: String
+    Default: foodtinder
+    Description: Database name.
+
+Resources:
+  # Created explicitly so logs get a retention period instead of living forever.
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-api
+      RetentionInDays: 7
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      # Caps request rate so a runaway client can't run up costs.
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 20
+        ThrottlingBurstLimit: 50
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST, PUT, OPTIONS]
+        AllowHeaders: [authorization, content-type, x-request-id]
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ApiLogGroup
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-api
+      CodeUri: ../../build/lambda/
+      Handler: bootstrap
+      Runtime: provided.al2023
+      Architectures: [arm64]
+      MemorySize: 256
+      Timeout: 15
+      Environment:
+        Variables:
+          MONGO_URI: !Ref MongoUri
+          MONGO_DB: !Ref MongoDatabase
+      Events:
+        # No Path/Method: the $default catch-all route. Routing happens in Go.
+        Api:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the API.
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com
